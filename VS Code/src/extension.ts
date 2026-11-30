@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
+import { createHash } from 'crypto';
 
 // Utilities for path handling
 function getWorkspaceRootForFile(fileFsPath: string): string | undefined {
@@ -36,8 +37,16 @@ function isPathRelative(rel: string) {
     return rel && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
-export function activate(context: vscode.ExtensionContext) {
+interface WorkspaceAutoSaveState {
+    workspaceKey: string;
+    folderUris: string[];
+    saveUri: string;
+    isTemporary: boolean;
+}
+
+export async function activate(context: vscode.ExtensionContext) {
     CodeMindMapPanel._context = context;
+    await CodeMindMapPanel.recoverWorkspaceAutoSave(context);
 
     context.subscriptions.push(
         vscode.commands.registerCommand('codeMindMap.openPanel', () => {
@@ -82,38 +91,269 @@ export function activate(context: vscode.ExtensionContext) {
     );
 
     // Reopen the diagram if it was open before the last reload
-    if (context.workspaceState.get<boolean>(CodeMindMapPanel.PANEL_OPEN_KEY)) {
+    if (
+        context.globalState.get<boolean>(CodeMindMapPanel.PANEL_OPEN_KEY)
+        || context.workspaceState.get<boolean>(CodeMindMapPanel.PANEL_OPEN_KEY)
+    ) {
         CodeMindMapPanel.createOrShow(context.extensionUri);
     }
 }
 
-export function deactivate() {}
+export async function deactivate(): Promise<void> {
+    if (CodeMindMapPanel.CurrentPanel) {
+        await CodeMindMapPanel._context?.globalState.update(CodeMindMapPanel.PANEL_OPEN_KEY, true);
+    }
+}
 
 export class CodeMindMapPanel {
     private static _lastSavePath: vscode.Uri | undefined;
     public static CurrentPanel: CodeMindMapPanel | undefined;
     public static _context: vscode.ExtensionContext | undefined;
     public static readonly PANEL_OPEN_KEY = 'panelWasOpen';
+    private static readonly WORKSPACE_AUTO_SAVE_STATE_KEY = 'workspaceAutoSaveState';
     private readonly _panel: vscode.WebviewPanel;
     private readonly _extensionUri: vscode.Uri;
     private _disposables: vscode.Disposable[] = [];
     private _lastSelection: { text: string; document: vscode.TextDocument; line: number } | undefined;
     private _lastSelectedNode: { id: string; topic: string; data: any } | undefined;
     private _pendingSaveUri: vscode.Uri | undefined;
+    private _pendingSaveIsTemporary = false;
+    private _pendingSaveWorkspaceKey: string | undefined;
+    private _workspaceTransition: {
+        workspaceKey: string;
+        saveUri: vscode.Uri;
+        isTemporary: boolean;
+        timeout: ReturnType<typeof setTimeout>;
+    } | undefined;
+    private _workspaceIdentityKey: string | undefined;
+    private _workspaceFolderUris: string[] = [];
+    private _isDisposed = false;
+    private _reopenAfterDispose = false;
     private static _sessionMindMapData: string | undefined; // Stores mind map state for restoration across window moves
+    private static _sessionMindMapWorkspaceKey: string | undefined;
 
     private requestExportMindMapData() {
         this._panel.webview.postMessage({ action: 'exportMindMapData' });
     }
 
     private initiateExportMindMapData() {
-        if (CodeMindMapPanel._lastSavePath) {
-            console.debug('Sending exportMindMapData message to webview');
-            this._pendingSaveUri = CodeMindMapPanel._lastSavePath;
-        } else {
-            console.debug('No last save path available');
-        }
+        this.setPendingSaveTarget();
         this.requestExportMindMapData();
+    }
+
+    private setPendingSaveTarget(uri?: vscode.Uri, isTemporary = false) {
+        this._pendingSaveUri = uri ?? CodeMindMapPanel._lastSavePath ?? CodeMindMapPanel.getTemporarySaveUri();
+        this._pendingSaveIsTemporary = uri
+            ? isTemporary
+            : !CodeMindMapPanel._lastSavePath && !!this._pendingSaveUri;
+        this._pendingSaveWorkspaceKey = CodeMindMapPanel.getWorkspaceStorageKey();
+    }
+
+    private static getWorkspaceFolderUris(): string[] {
+        return (vscode.workspace.workspaceFolders ?? [])
+            .map(folder => folder.uri.toString())
+            .sort();
+    }
+
+    private static getFolderStorageKey(folderUris = CodeMindMapPanel.getWorkspaceFolderUris()): string {
+        return createHash('sha256').update(folderUris.join('\n')).digest('hex');
+    }
+
+    private static getWorkspaceStorageKey(): string | undefined {
+        const folders = vscode.workspace.workspaceFolders;
+        if (!folders?.length) {
+            return undefined;
+        }
+
+        const workspaceIdentity = vscode.workspace.workspaceFile?.toString()
+            ?? folders.map(folder => folder.uri.toString()).sort().join('\n');
+        return createHash('sha256').update(workspaceIdentity).digest('hex');
+    }
+
+    private static parseSaveUri(value: string): vscode.Uri {
+        const uri = CodeMindMapPanel.isUriString(value)
+            ? vscode.Uri.parse(value)
+            : vscode.Uri.file(value);
+        return CodeMindMapPanel.normalizeStorageUri(uri);
+    }
+
+    private static parseConfiguredSaveUri(value: string): vscode.Uri {
+        const uri = CodeMindMapPanel.isUriString(value)
+            ? vscode.Uri.parse(value)
+            : vscode.Uri.file(toAbsoluteFromWorkspace(value));
+        return CodeMindMapPanel.normalizeStorageUri(uri);
+    }
+
+    private static normalizeStorageUri(uri: vscode.Uri): vscode.Uri {
+        if (uri.scheme !== 'vscode-userdata') {
+            return uri;
+        }
+
+        const storagePath = uri.fsPath.replace(/^[\\/]+(?=[a-zA-Z]:[\\/])/i, '');
+        return /^[a-zA-Z]:[\\/]/.test(storagePath)
+            ? vscode.Uri.file(storagePath)
+            : uri;
+    }
+
+    private static isUriString(value: string): boolean {
+        return /^[a-zA-Z][a-zA-Z\d+.-]*:/.test(value)
+            && !/^[a-zA-Z]:[\\/]/.test(value);
+    }
+
+    private static getSavePathSettingValue(uri: vscode.Uri): string {
+        return uri.scheme === 'file'
+            ? toWorkspaceRelative(uri.fsPath)
+            : uri.toString();
+    }
+
+    private static getTemporarySaveDirectoryUri(): vscode.Uri | undefined {
+        if (!CodeMindMapPanel._context || !CodeMindMapPanel.getWorkspaceStorageKey()) {
+            return undefined;
+        }
+        const storageUri = CodeMindMapPanel.normalizeStorageUri(CodeMindMapPanel._context.globalStorageUri);
+        return vscode.Uri.joinPath(storageUri, 'autosave');
+    }
+
+    private static getTemporarySaveUri(): vscode.Uri | undefined {
+        const workspaceKey = CodeMindMapPanel.getWorkspaceStorageKey();
+        if (!workspaceKey || !CodeMindMapPanel._context) {
+            return undefined;
+        }
+        return CodeMindMapPanel.getTemporarySaveUriForKey(workspaceKey);
+    }
+
+    private static getTemporarySaveUriForKey(workspaceKey: string): vscode.Uri | undefined {
+        if (!CodeMindMapPanel._context) {
+            return undefined;
+        }
+        const storageUri = CodeMindMapPanel.normalizeStorageUri(CodeMindMapPanel._context.globalStorageUri);
+        return vscode.Uri.joinPath(
+            storageUri,
+            'autosave',
+            `${workspaceKey}.json`
+        );
+    }
+
+    public static async recoverWorkspaceAutoSave(context: vscode.ExtensionContext): Promise<void> {
+        const currentWorkspaceKey = CodeMindMapPanel.getWorkspaceStorageKey();
+        if (!currentWorkspaceKey) {
+            return;
+        }
+
+        const previousState = context.globalState.get<WorkspaceAutoSaveState>(
+            CodeMindMapPanel.WORKSPACE_AUTO_SAVE_STATE_KEY
+        );
+        const currentFolderUris = CodeMindMapPanel.getWorkspaceFolderUris();
+        let migratedSaveUri: vscode.Uri | undefined;
+        if (
+            previousState
+            && previousState.workspaceKey !== currentWorkspaceKey
+            && JSON.stringify(previousState.folderUris) === JSON.stringify(currentFolderUris)
+        ) {
+            const saveUri = previousState.isTemporary
+                ? CodeMindMapPanel.getTemporarySaveUri()
+                : CodeMindMapPanel.parseSaveUri(previousState.saveUri);
+            if (saveUri) {
+                try {
+                    if (previousState.isTemporary) {
+                        const oldSaveUri = CodeMindMapPanel.parseSaveUri(previousState.saveUri);
+                        const data = await vscode.workspace.fs.readFile(oldSaveUri);
+                        const newDirectory = CodeMindMapPanel.getTemporarySaveDirectoryUri();
+                        if (!newDirectory) {
+                            return;
+                        }
+                        await vscode.workspace.fs.createDirectory(newDirectory);
+                        await vscode.workspace.fs.writeFile(saveUri, data);
+                    }
+                    migratedSaveUri = saveUri;
+                    await vscode.workspace.getConfiguration('codeMindMap').update(
+                        'autoSavePath',
+                        CodeMindMapPanel.getSavePathSettingValue(saveUri),
+                        vscode.ConfigurationTarget.Workspace
+                    );
+                } catch (error) {
+                    const isMissingTemporarySave = previousState.isTemporary
+                        && error instanceof vscode.FileSystemError
+                        && error.code === 'FileNotFound';
+                    if (!isMissingTemporarySave) {
+                        vscode.window.showErrorMessage('Failed to restore mind map after saving the workspace: ' + error);
+                        return;
+                    }
+                }
+            }
+        } else if (
+            !previousState
+            && !vscode.workspace.getConfiguration('codeMindMap').get<string>('autoSavePath')
+            && vscode.workspace.workspaceFile
+        ) {
+            const folderKey = CodeMindMapPanel.getFolderStorageKey(currentFolderUris);
+            if (folderKey !== currentWorkspaceKey) {
+                const oldSaveUri = CodeMindMapPanel.getTemporarySaveUriForKey(folderKey);
+                const newSaveUri = CodeMindMapPanel.getTemporarySaveUri();
+                const newDirectory = CodeMindMapPanel.getTemporarySaveDirectoryUri();
+                if (oldSaveUri && newSaveUri && newDirectory) {
+                    let data: Uint8Array | undefined;
+                    try {
+                        data = await vscode.workspace.fs.readFile(oldSaveUri);
+                    } catch (error) {
+                        if (!(error instanceof vscode.FileSystemError) || error.code !== 'FileNotFound') {
+                            vscode.window.showErrorMessage('Failed to restore mind map after saving the workspace: ' + error);
+                            return;
+                        }
+                    }
+                    if (data) {
+                        try {
+                            await vscode.workspace.fs.createDirectory(newDirectory);
+                            await vscode.workspace.fs.writeFile(newSaveUri, data);
+                            migratedSaveUri = newSaveUri;
+                            await vscode.workspace.getConfiguration('codeMindMap').update(
+                                'autoSavePath',
+                                CodeMindMapPanel.getSavePathSettingValue(newSaveUri),
+                                vscode.ConfigurationTarget.Workspace
+                            );
+                        } catch (error) {
+                            vscode.window.showErrorMessage('Failed to restore mind map after saving the workspace: ' + error);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        const config = vscode.workspace.getConfiguration('codeMindMap');
+        const configuredPath = config.get<string>('autoSavePath');
+        const saveUri = configuredPath
+            ? CodeMindMapPanel.parseConfiguredSaveUri(configuredPath)
+            : migratedSaveUri ?? CodeMindMapPanel.getTemporarySaveUri();
+        if (saveUri) {
+            await CodeMindMapPanel.storeWorkspaceAutoSaveState(
+                saveUri,
+                !configuredPath || CodeMindMapPanel.isTemporarySaveUri(saveUri)
+            );
+        }
+    }
+
+    private static isTemporarySaveUri(uri: vscode.Uri): boolean {
+        return uri.toString() === CodeMindMapPanel.getTemporarySaveUri()?.toString();
+    }
+
+    private static async storeWorkspaceAutoSaveState(
+        saveUri: vscode.Uri,
+        isTemporary: boolean,
+        workspaceKey = CodeMindMapPanel.getWorkspaceStorageKey()
+    ): Promise<void> {
+        if (!workspaceKey || !CodeMindMapPanel._context) {
+            return;
+        }
+        await CodeMindMapPanel._context.globalState.update(
+            CodeMindMapPanel.WORKSPACE_AUTO_SAVE_STATE_KEY,
+            {
+                workspaceKey,
+                folderUris: CodeMindMapPanel.getWorkspaceFolderUris(),
+                saveUri: saveUri.toString(),
+                isTemporary
+            } satisfies WorkspaceAutoSaveState
+        );
     }
 
     public static createOrShow(extensionUri: vscode.Uri) {
@@ -125,6 +365,16 @@ export class CodeMindMapPanel {
         if (CodeMindMapPanel.CurrentPanel) {
             CodeMindMapPanel.CurrentPanel._panel.reveal(column);
             return;
+        }
+
+        CodeMindMapPanel._lastSavePath = undefined;
+        const config = vscode.workspace.getConfiguration('codeMindMap');
+        const lastSavePath = config.get<string>('autoSavePath');
+        if (lastSavePath) {
+            const configuredUri = CodeMindMapPanel.parseConfiguredSaveUri(lastSavePath);
+            if (!CodeMindMapPanel.isTemporarySaveUri(configuredUri)) {
+                CodeMindMapPanel._lastSavePath = configuredUri;
+            }
         }
 
         // Otherwise, create a new panel
@@ -143,14 +393,7 @@ export class CodeMindMapPanel {
 
         CodeMindMapPanel.CurrentPanel = new CodeMindMapPanel(panel, extensionUri);
         CodeMindMapPanel._context?.workspaceState.update(CodeMindMapPanel.PANEL_OPEN_KEY, true);
-
-        // Try to load last save path from workspace settings
-        const config = vscode.workspace.getConfiguration('codeMindMap');
-        let lastSavePath = config.get<string>('autoSavePath');
-        if (lastSavePath) {
-            lastSavePath = toAbsoluteFromWorkspace(lastSavePath);
-            CodeMindMapPanel._lastSavePath = vscode.Uri.file(lastSavePath);
-        }
+        CodeMindMapPanel._context?.globalState.update(CodeMindMapPanel.PANEL_OPEN_KEY, true);
 
     }
 
@@ -217,15 +460,18 @@ export class CodeMindMapPanel {
             }
         }
 
-        this._panel.onDidDispose(() => this.dispose(), null, this._disposables);
+        this._panel.onDidDispose(() => this.dispose(true), null, this._disposables);
 
         // Handle messages from the webview
         this._panel.webview.onDidReceiveMessage(
             async message => {
                 switch (message.action) {
                     case 'initMindMap':
-                        if (!CodeMindMapPanel.loadDataFromLastSavePath(this._panel)) {
-                            if (CodeMindMapPanel._sessionMindMapData) {
+                        if (!await CodeMindMapPanel.loadDataFromLastSavePath(this._panel)) {
+                            if (
+                                CodeMindMapPanel._sessionMindMapData
+                                && CodeMindMapPanel._sessionMindMapWorkspaceKey === CodeMindMapPanel.getWorkspaceStorageKey()
+                            ) {
                                 this.importMindMapData(CodeMindMapPanel._sessionMindMapData);
                             }
                         }
@@ -318,26 +564,48 @@ export class CodeMindMapPanel {
                             CodeMindMapPanel._lastSavePath = saveUri;
                             // Save to workspace settings if available
                             await this.SaveToWorkspaceSettings();
+                            // Store the save URI for later use
+                            this.setPendingSaveTarget(saveUri);
                             // Request mind map data from the webview
                             this.requestExportMindMapData();
-                            // Store the save URI for later use
-                            this._pendingSaveUri = saveUri;
                         }
                         break;
 
                     case 'exportedMindMapData':
-                        if (message.data) {
-                            CodeMindMapPanel._sessionMindMapData = message.data
-                            if (this._pendingSaveUri) {
+                        if (typeof message.data === 'string') {
+                            CodeMindMapPanel._sessionMindMapData = message.data;
+                            const pendingSaveUri = this._pendingSaveUri;
+                            const pendingSaveIsTemporary = this._pendingSaveIsTemporary;
+                            const pendingSaveWorkspaceKey = this._pendingSaveWorkspaceKey;
+                            this._pendingSaveUri = undefined;
+                            this._pendingSaveIsTemporary = false;
+                            this._pendingSaveWorkspaceKey = undefined;
+                            CodeMindMapPanel._sessionMindMapWorkspaceKey = pendingSaveWorkspaceKey
+                                ?? CodeMindMapPanel.getWorkspaceStorageKey();
+                            if (pendingSaveUri) {
                                 try {
-                                    await vscode.workspace.fs.writeFile(
-                                        this._pendingSaveUri,
-                                        new TextEncoder().encode(message.data)
+                                    await this.writeMindMapData(
+                                        pendingSaveUri,
+                                        message.data,
+                                        pendingSaveIsTemporary
                                     );
+                                    await CodeMindMapPanel.storeWorkspaceAutoSaveState(
+                                        pendingSaveUri,
+                                        pendingSaveIsTemporary,
+                                        pendingSaveWorkspaceKey
+                                    );
+                                    if (
+                                        this._workspaceTransition
+                                        && this._workspaceTransition.saveUri.toString() === pendingSaveUri.toString()
+                                    ) {
+                                        clearTimeout(this._workspaceTransition.timeout);
+                                        const transition = this._workspaceTransition;
+                                        this._workspaceTransition = undefined;
+                                        await this.finishWorkspaceTransition(transition);
+                                    }
                                 } catch (error) {
                                     vscode.window.showErrorMessage('Failed to save mind map: ' + error);
                                 }
-                                this._pendingSaveUri = undefined;
                             }
                         }
                         break;
@@ -362,7 +630,9 @@ export class CodeMindMapPanel {
                                 CodeMindMapPanel._lastSavePath = openUri[0];
                                 await this.SaveToWorkspaceSettings();
 
-                                CodeMindMapPanel._sessionMindMapData = data
+                                CodeMindMapPanel._sessionMindMapData = data;
+                                CodeMindMapPanel._sessionMindMapWorkspaceKey = CodeMindMapPanel.getWorkspaceStorageKey();
+                                await CodeMindMapPanel.storeWorkspaceAutoSaveState(openUri[0], false);
                                 this.importMindMapData(data);
 
                             } catch (error) {
@@ -386,11 +656,18 @@ export class CodeMindMapPanel {
                         
                         if (result === 'OK') {
                             CodeMindMapPanel._lastSavePath = undefined;
+                            await this.clearWorkspaceAutoSavePath();
                             CodeMindMapPanel._sessionMindMapData = undefined;
+                            CodeMindMapPanel._sessionMindMapWorkspaceKey = CodeMindMapPanel.getWorkspaceStorageKey();
                             this._pendingSaveUri = undefined;
-                            this._panel.webview.postMessage({
+                            this.setPendingSaveTarget(
+                                CodeMindMapPanel.getTemporarySaveUri(),
+                                true
+                            );
+                            await this._panel.webview.postMessage({
                                 action: 'resetMindMap'
                             });
+                            this.requestExportMindMapData();
                         }
                         break;
 
@@ -417,12 +694,106 @@ export class CodeMindMapPanel {
             this._disposables
         );
 
-        // Call when a new workspace is created
-        vscode.workspace.onDidChangeWorkspaceFolders(async (event) => {
-            if (event.added.length > 0 && vscode.workspace.workspaceFile) {
-                await this.SaveToWorkspaceSettings();
+        this._workspaceIdentityKey = CodeMindMapPanel.getWorkspaceStorageKey();
+        this._workspaceFolderUris = CodeMindMapPanel.getWorkspaceFolderUris();
+        const identityCheck = setInterval(() => this.checkWorkspaceIdentity(), 500);
+        this._disposables.push({ dispose: () => clearInterval(identityCheck) });
+        this._disposables.push(
+            vscode.workspace.onDidChangeWorkspaceFolders(() => this.checkWorkspaceIdentity())
+        );
+    }
+
+    private checkWorkspaceIdentity() {
+        const workspaceKey = CodeMindMapPanel.getWorkspaceStorageKey();
+        const folderUris = CodeMindMapPanel.getWorkspaceFolderUris();
+        if (workspaceKey === this._workspaceIdentityKey) {
+            return;
+        }
+
+        const previousFolderUris = this._workspaceFolderUris;
+        const previousWorkspaceKey = this._workspaceIdentityKey;
+        this._workspaceIdentityKey = workspaceKey;
+        this._workspaceFolderUris = folderUris;
+
+        if (
+            !workspaceKey
+            || !previousWorkspaceKey
+            || JSON.stringify(previousFolderUris) !== JSON.stringify(folderUris)
+            || this._workspaceTransition
+        ) {
+            return;
+        }
+
+        const saveUri = CodeMindMapPanel._lastSavePath
+            ?? CodeMindMapPanel.getTemporarySaveUri();
+        if (!saveUri) {
+            return;
+        }
+
+        const isTemporary = !CodeMindMapPanel._lastSavePath;
+        const timeout = setTimeout(async () => {
+            const transition = this._workspaceTransition;
+            if (!transition || transition.workspaceKey !== workspaceKey) {
+                return;
             }
-        });
+            this._workspaceTransition = undefined;
+            this._pendingSaveUri = undefined;
+            this._pendingSaveWorkspaceKey = undefined;
+            const data = CodeMindMapPanel._sessionMindMapData;
+            if (!data) {
+                vscode.window.showErrorMessage('Could not preserve the mind map while saving the workspace.');
+                return;
+            }
+            try {
+                await this.writeMindMapData(transition.saveUri, data, transition.isTemporary);
+                await CodeMindMapPanel.storeWorkspaceAutoSaveState(
+                    transition.saveUri,
+                    transition.isTemporary,
+                    transition.workspaceKey
+                );
+                await this.finishWorkspaceTransition(transition);
+            } catch (error) {
+                vscode.window.showErrorMessage('Failed to preserve the mind map while saving the workspace: ' + error);
+            }
+        }, 2000);
+
+        this._workspaceTransition = {
+            workspaceKey,
+            saveUri,
+            isTemporary,
+            timeout
+        };
+        this.setPendingSaveTarget(saveUri, isTemporary);
+        this.requestExportMindMapData();
+    }
+
+    private async writeMindMapData(uri: vscode.Uri, data: string, isTemporary: boolean): Promise<void> {
+        if (isTemporary) {
+            const temporaryDirectory = CodeMindMapPanel.getTemporarySaveDirectoryUri();
+            if (temporaryDirectory) {
+                await vscode.workspace.fs.createDirectory(temporaryDirectory);
+            }
+        }
+        await vscode.workspace.fs.writeFile(uri, new TextEncoder().encode(data));
+    }
+
+    private async finishWorkspaceTransition(transition: {
+        workspaceKey: string;
+        saveUri: vscode.Uri;
+        isTemporary: boolean;
+        timeout: ReturnType<typeof setTimeout>;
+    }): Promise<void> {
+        if (this._isDisposed || CodeMindMapPanel.getWorkspaceStorageKey() !== transition.workspaceKey) {
+            return;
+        }
+        await this.SaveToWorkspaceSettings(transition.saveUri);
+        await CodeMindMapPanel.storeWorkspaceAutoSaveState(
+            transition.saveUri,
+            transition.isTemporary,
+            transition.workspaceKey
+        );
+        this._reopenAfterDispose = true;
+        this._panel.dispose();
     }
 
     private importMindMapData(data: string) {
@@ -432,24 +803,33 @@ export class CodeMindMapPanel {
         });
     }
 
-    private static loadDataFromLastSavePath(panel: vscode.WebviewPanel): boolean {
-        if (!CodeMindMapPanel._lastSavePath) {
+    private static async loadDataFromLastSavePath(panel: vscode.WebviewPanel): Promise<boolean> {
+        const isTemporary = !CodeMindMapPanel._lastSavePath;
+        const saveUri = CodeMindMapPanel._lastSavePath ?? CodeMindMapPanel.getTemporarySaveUri();
+        if (!saveUri) {
             return false;
         }
-        vscode.workspace.fs.readFile(CodeMindMapPanel._lastSavePath).then(
-            fileContent => {
-                const data = new TextDecoder().decode(fileContent);
-                CodeMindMapPanel._sessionMindMapData = data
-                panel.webview.postMessage({
-                    action: 'importMindMapData',
-                    data: data
-                });
-            },
-            error => {
-                vscode.window.showErrorMessage('Failed to load mind map: ' + error);
+        try {
+            const fileContent = await vscode.workspace.fs.readFile(saveUri);
+            const data = new TextDecoder().decode(fileContent);
+            CodeMindMapPanel._sessionMindMapData = data;
+            CodeMindMapPanel._sessionMindMapWorkspaceKey = CodeMindMapPanel.getWorkspaceStorageKey();
+            panel.webview.postMessage({
+                action: 'importMindMapData',
+                data
+            });
+            return true;
+        } catch (error) {
+            if (
+                isTemporary
+                && error instanceof vscode.FileSystemError
+                && error.code === 'FileNotFound'
+            ) {
+                return false;
             }
-        );
-        return true;
+            vscode.window.showErrorMessage('Failed to load mind map: ' + error);
+            return true;
+        }
     }
 
     private async copyToClipboard(text: string) {
@@ -461,17 +841,27 @@ export class CodeMindMapPanel {
         }
     }
 
-    private async SaveToWorkspaceSettings() {
-        if (!CodeMindMapPanel._lastSavePath) {
+    private async SaveToWorkspaceSettings(saveUri?: vscode.Uri) {
+        const targetUri = saveUri
+            ?? CodeMindMapPanel._lastSavePath
+            ?? CodeMindMapPanel.getTemporarySaveUri();
+        if (!targetUri) {
             return;
         }
         const workspaceFolders = vscode.workspace.workspaceFolders;
         if (workspaceFolders && workspaceFolders.length > 0) {
             const config = vscode.workspace.getConfiguration('codeMindMap');
-            var relativePath = toWorkspaceRelative(CodeMindMapPanel._lastSavePath.fsPath);
-            console.debug('Saving to workspace settings: ' + relativePath);
-            await config.update('autoSavePath', relativePath, vscode.ConfigurationTarget.Workspace);
+            const savePath = CodeMindMapPanel.getSavePathSettingValue(targetUri);
+            await config.update('autoSavePath', savePath, vscode.ConfigurationTarget.Workspace);
         }
+    }
+
+    private async clearWorkspaceAutoSavePath() {
+        if (!vscode.workspace.workspaceFolders?.length) {
+            return;
+        }
+        const config = vscode.workspace.getConfiguration('codeMindMap');
+        await config.update('autoSavePath', '', vscode.ConfigurationTarget.Workspace);
     }
 
     private async navigateToCode({ code, data }: { code: string; data: any; }) {
@@ -688,15 +1078,30 @@ export class CodeMindMapPanel {
         );
     }
 
-    public dispose() {
+    public dispose(panelAlreadyDisposed = false) {
+        if (this._isDisposed) {
+            return;
+        }
+        this._isDisposed = true;
+        if (this._workspaceTransition) {
+            clearTimeout(this._workspaceTransition.timeout);
+            this._workspaceTransition = undefined;
+        }
+        const reopenAfterDispose = this._reopenAfterDispose;
         CodeMindMapPanel.CurrentPanel = undefined;
         CodeMindMapPanel._context?.workspaceState.update(CodeMindMapPanel.PANEL_OPEN_KEY, false);
-        this._panel.dispose();
+        CodeMindMapPanel._context?.globalState.update(CodeMindMapPanel.PANEL_OPEN_KEY, false);
+        if (!panelAlreadyDisposed) {
+            this._panel.dispose();
+        }
         while (this._disposables.length) {
             const x = this._disposables.pop();
             if (x) {
                 x.dispose();
             }
+        }
+        if (reopenAfterDispose) {
+            CodeMindMapPanel.createOrShow(this._extensionUri);
         }
     }
 
@@ -933,7 +1338,7 @@ export class CodeMindMapPanel {
                                     id: 'bd1babdd5c18a7a2',
                                 },
                                 {
-                                    topic: 'The path to the autosave file is stored in the workspace settings (.code-workspace). Do "Save Workspace As..." to save the path.',
+                                    topic: 'The path to the autosave file is stored in the workspace settings (.code-workspace).',
                                     id: 'bd1ba81d9bc95a7e',
                                 },
                             ],
