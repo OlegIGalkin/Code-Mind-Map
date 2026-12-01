@@ -28,7 +28,11 @@ See screenshots at [CodeMindMap.com](https://codemindmap.com/)
 
 ## Versions
 
-- **v1.21.1**
+- **v1.21.2**
+  - Auto-save to  temporary file in VS Code. 
+  - Fixed the panel not responding after saving the workplace. 
+
+  - **v1.21.1**
   - Fixed issue: "Mind map is lost when moving tab to new window". 
 
 - **v1.21**
